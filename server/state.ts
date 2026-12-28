@@ -131,11 +131,41 @@ export class StateStore {
   private statePath: string;
   private state: StudioState;
   private listeners = new Set<(state: StudioState) => void>();
+  private diskVersion = "";
 
   constructor(dataDir: string, defaultWorkspace: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.statePath = path.join(dataDir, "state.json");
     this.state = this.loadFromDisk(defaultWorkspace);
+    this.diskVersion = this.readDiskVersion();
+    // Claude and the browser version each run their own server on the same file.
+    fs.watchFile(this.statePath, { interval: 1000, persistent: false }, () => {
+      if (this.syncFromDisk()) this.emit();
+    });
+  }
+
+  private readDiskVersion(): string {
+    try {
+      const st = fs.statSync(this.statePath);
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "";
+    }
+  }
+
+  /** Pick up changes saved by another server, so this one does not write over them. */
+  private syncFromDisk(): boolean {
+    const version = this.readDiskVersion();
+    if (!version || version === this.diskVersion) return false;
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.statePath, "utf-8")) as StudioState;
+      if (!saved.projects || !saved.activeWorkspace) return false;
+      this.state = saved;
+      this.diskVersion = version;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private loadFromDisk(defaultWorkspace: string): StudioState {
@@ -212,6 +242,7 @@ export class StateStore {
     const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 0o600 });
     fs.renameSync(tmp, this.statePath);
+    this.diskVersion = this.readDiskVersion();
   }
 
   getState(): StudioState {
@@ -235,11 +266,15 @@ export class StateStore {
   }
 
   update(mutator: (draft: StudioState) => void): StudioState {
+    const pulled = this.syncFromDisk();
     const draft = this.getState();
     mutator(draft);
     // The panel reloads on every state_changed event, and loading rescans the workspace through
     // update(). Announcing rescans that found nothing new would make it reload forever.
-    if (JSON.stringify(draft) === JSON.stringify(this.state)) return this.getState();
+    if (JSON.stringify(draft) === JSON.stringify(this.state)) {
+      if (pulled) this.emit();
+      return this.getState();
+    }
     draft.updatedAt = new Date().toISOString();
     this.state = draft;
     this.writeAtomic(draft);

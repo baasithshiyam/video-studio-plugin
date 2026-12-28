@@ -81,6 +81,30 @@ workspace/
 
 ---
 
+## Opening it in Google Chrome
+
+```bash
+./start.sh
+```
+
+This starts Video Studio and opens it at http://127.0.0.1:47830. The first run installs what it needs. You need [Node.js](https://nodejs.org) 22 or newer and `ffmpeg` (`brew install ffmpeg`).
+
+```bash
+./start.sh stop
+```
+
+It also stops by itself 30 minutes after the last tab is closed. Only this computer can open the page.
+
+To add a Desktop icon that runs `start.sh` (macOS):
+
+```bash
+npm run install:browser
+```
+
+Videos go in `~/VideoStudioWorkspace`. Notes and drafts are shared with the Claude app. Buttons that need an AI open a new Claude Code session with the request typed in, and you press Enter to send it. This part needs the Claude desktop app on macOS; elsewhere the request is copied so you can paste it.
+
+---
+
 ## Using with Claude
 
 ```bash

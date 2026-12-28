@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { isBrowserHostRunning, startBrowserHost } from "./browserHost.js";
 import { z } from "zod";
 import { startMediaServer } from "./mediaServer.js";
 import { claudeInstructions, configuredHost, detectHost } from "./host.js";
@@ -125,6 +126,11 @@ function makeErrorResult(message: string) {
 
 async function main() {
   const { dataDir } = parseArgs();
+  const browserMode = process.argv.includes("--browser");
+  if (browserMode) {
+    process.env.VIDEO_STUDIO_HOST ??= "claude";
+    if (await isBrowserHostRunning()) return;
+  }
   const store = new StateStore(dataDir, DEFAULT_WORKSPACE);
 
   // Initial folder scaffolding & project scan
@@ -1792,6 +1798,14 @@ function sanitizeYouTubeText(s: string): string {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+
+  if (browserMode) {
+    await startBrowserHost(server, {
+      workspace: () => store.getState().activeWorkspace,
+      onIdle: shutdown,
+    });
+    return;
+  }
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

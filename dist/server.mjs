@@ -1,9 +1,9 @@
 // server/index.ts
-import { execFile as execFile4 } from "node:child_process";
-import fs7 from "node:fs";
+import { execFile as execFile5 } from "node:child_process";
+import fs8 from "node:fs";
 import os3 from "node:os";
-import path6 from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import path7 from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { promisify as promisify4 } from "node:util";
 import {
   RESOURCE_MIME_TYPE,
@@ -12,26 +12,187 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+
+// server/browserHost.ts
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+var APP_URI = "ui://video-studio/app.html";
+var HEALTH_NAME = "video-studio-browser";
+var IDLE_EXIT_MS = 30 * 6e4;
+var MAX_BODY_BYTES = 32 * 1024 * 1024;
+function browserPort() {
+  return Number(process.env.VIDEO_STUDIO_BROWSER_PORT) || 47830;
+}
+async function isBrowserHostRunning() {
+  try {
+    const res = await fetch(`http://127.0.0.1:${browserPort()}/health`, { signal: AbortSignal.timeout(1500) });
+    return await res.text() === HEALTH_NAME;
+  } catch {
+    return false;
+  }
+}
+function hostPage(key) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="studio-key" content="${key}">
+<title>Video Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23181a20'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%23ff8a3d'/%3E%3C/svg%3E">
+<style>
+:root { color-scheme: light dark; }
+html, body { margin: 0; height: 100%; }
+iframe { border: 0; width: 100%; height: 100dvh; display: block; }
+#stopped { position: fixed; inset: 0; display: grid; place-content: center; gap: 8px; padding: 24px; text-align: center; font: 16px/1.5 system-ui, sans-serif; background: Canvas; color: CanvasText; }
+#stopped[hidden] { display: none; }
+#stopped h1 { font-size: 22px; margin: 0; }
+#stopped p { margin: 0; }
+</style>
+</head>
+<body>
+<iframe id="panel" title="Video Studio" allow="clipboard-write; fullscreen; autoplay" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"></iframe>
+<div id="stopped" role="alert" hidden><h1>Video Studio has stopped</h1><p>Open it again from its icon. This page will reconnect by itself.</p></div>
+<script type="module" src="/browser-host.js"></script>
+</body>
+</html>`;
+}
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Error("Request is too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
+function openInClaude(text, workspace) {
+  const url = `claude://code/new?q=${encodeURIComponent(text)}&folder=${encodeURIComponent(workspace)}`;
+  if (process.platform !== "darwin") return Promise.resolve(false);
+  return new Promise((resolve) => execFile("/usr/bin/open", [url], (err) => resolve(!err)));
+}
+async function startBrowserHost(server, options) {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "video-studio-browser", version: "1.0.0" });
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  const port = browserPort();
+  const allowedHosts = /* @__PURE__ */ new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const key = crypto.randomBytes(24).toString("hex");
+  const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ui", "browser-host.js");
+  const openPages = /* @__PURE__ */ new Set();
+  let idleTimer;
+  const watchIdle = () => {
+    clearTimeout(idleTimer);
+    if (openPages.size === 0) idleTimer = setTimeout(() => void options.onIdle(), IDLE_EXIT_MS);
+  };
+  const listener = http.createServer(async (req, res) => {
+    const send = (status, type, body) => {
+      res.writeHead(status, {
+        "Content-Type": `${type}; charset=utf-8`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer"
+      });
+      res.end(body);
+    };
+    try {
+      if (!allowedHosts.has(req.headers.host ?? "")) return send(403, "text/plain", "Forbidden");
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+      const route = `${req.method} ${url.pathname}`;
+      if (route === "GET /health") return send(200, "text/plain", HEALTH_NAME);
+      if (route === "GET /") {
+        res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+        return send(200, "text/html", hostPage(key));
+      }
+      if (route === "GET /browser-host.js") {
+        return send(200, "text/javascript", fs.readFileSync(scriptPath, "utf-8"));
+      }
+      const given = req.headers["x-studio-key"] ?? url.searchParams.get("key");
+      if (given !== key) return send(403, "text/plain", "Forbidden");
+      if (route === "GET /alive") {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.write("retry: 2000\n\n");
+        openPages.add(res);
+        watchIdle();
+        req.on("close", () => {
+          openPages.delete(res);
+          watchIdle();
+        });
+        return;
+      }
+      if (route === "GET /panel") {
+        const { contents } = await client.readResource({ uri: APP_URI });
+        const page = contents[0];
+        const { resourceDomains, connectDomains } = page._meta.ui.csp;
+        const assets = resourceDomains.join(" ");
+        res.setHeader(
+          "Content-Security-Policy",
+          [
+            "default-src 'none'",
+            `script-src 'unsafe-inline' ${assets}`,
+            `style-src 'unsafe-inline' ${assets}`,
+            `img-src data: blob: ${assets}`,
+            `media-src data: blob: ${assets}`,
+            `font-src data: ${assets}`,
+            `connect-src ${connectDomains.join(" ")}`,
+            "base-uri 'none'",
+            "frame-ancestors 'self'"
+          ].join("; ")
+        );
+        return send(200, "text/html", page.text);
+      }
+      if (route === "POST /call") {
+        const { name, arguments: args } = JSON.parse(await readBody(req));
+        const result = await client.callTool({ name, arguments: args }, void 0, { timeout: 10 * 6e4 });
+        return send(200, "application/json", JSON.stringify(result));
+      }
+      if (route === "POST /claude") {
+        const { text } = JSON.parse(await readBody(req));
+        const opened = await openInClaude(text, options.workspace());
+        return send(200, "application/json", JSON.stringify({ opened }));
+      }
+      return send(404, "text/plain", "Not found");
+    } catch (err) {
+      if (res.headersSent) res.end();
+      else send(500, "text/plain", err instanceof Error ? err.message : String(err));
+    }
+  });
+  await new Promise((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(port, "127.0.0.1", resolve);
+  });
+  watchIdle();
+  console.log(`Video Studio is at http://127.0.0.1:${port}`);
+}
+
+// server/index.ts
 import { z } from "zod";
 
 // server/mediaServer.ts
-import { execFile as execFile2, spawn } from "node:child_process";
-import crypto from "node:crypto";
-import fs3 from "node:fs";
-import http from "node:http";
-import path3 from "node:path";
+import { execFile as execFile3, spawn } from "node:child_process";
+import crypto2 from "node:crypto";
+import fs4 from "node:fs";
+import http2 from "node:http";
+import path4 from "node:path";
 import { promisify as promisify2 } from "node:util";
 
 // server/workspace.ts
-import { execFile } from "node:child_process";
-import fs2 from "node:fs";
+import { execFile as execFile2 } from "node:child_process";
+import fs3 from "node:fs";
 import os from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 import { promisify } from "node:util";
 
 // server/state.ts
-import fs from "node:fs";
-import path from "node:path";
+import fs2 from "node:fs";
+import path2 from "node:path";
 var MODE_SKILL_DEFAULTS = {
   1: ["gemini-frontend-design", "visual-explainer-mastery"],
   2: ["gemini-frontend-design", "visual-explainer-mastery", "unslop"],
@@ -142,19 +303,46 @@ var StateStore = class {
   statePath;
   state;
   listeners = /* @__PURE__ */ new Set();
+  diskVersion = "";
   constructor(dataDir, defaultWorkspace) {
-    fs.mkdirSync(dataDir, { recursive: true });
-    this.statePath = path.join(dataDir, "state.json");
+    fs2.mkdirSync(dataDir, { recursive: true });
+    this.statePath = path2.join(dataDir, "state.json");
     this.state = this.loadFromDisk(defaultWorkspace);
+    this.diskVersion = this.readDiskVersion();
+    fs2.watchFile(this.statePath, { interval: 1e3, persistent: false }, () => {
+      if (this.syncFromDisk()) this.emit();
+    });
+  }
+  readDiskVersion() {
+    try {
+      const st = fs2.statSync(this.statePath);
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "";
+    }
+  }
+  /** Pick up changes saved by another server, so this one does not write over them. */
+  syncFromDisk() {
+    const version = this.readDiskVersion();
+    if (!version || version === this.diskVersion) return false;
+    try {
+      const saved = JSON.parse(fs2.readFileSync(this.statePath, "utf-8"));
+      if (!saved.projects || !saved.activeWorkspace) return false;
+      this.state = saved;
+      this.diskVersion = version;
+      return true;
+    } catch {
+      return false;
+    }
   }
   loadFromDisk(defaultWorkspace) {
-    if (!fs.existsSync(this.statePath)) {
+    if (!fs2.existsSync(this.statePath)) {
       const initial = defaultStudioState(defaultWorkspace);
       this.writeAtomic(initial);
       return initial;
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(this.statePath, "utf-8"));
+      const raw = JSON.parse(fs2.readFileSync(this.statePath, "utf-8"));
       const base = defaultStudioState(defaultWorkspace);
       const mergedPresets = mergePresets(raw.skillPresets);
       const projects = raw.projects ?? {};
@@ -215,8 +403,9 @@ var StateStore = class {
   }
   writeAtomic(next) {
     const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 384 });
-    fs.renameSync(tmp, this.statePath);
+    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 384 });
+    fs2.renameSync(tmp, this.statePath);
+    this.diskVersion = this.readDiskVersion();
   }
   getState() {
     return structuredClone(this.state);
@@ -235,9 +424,13 @@ var StateStore = class {
     }
   }
   update(mutator) {
+    const pulled = this.syncFromDisk();
     const draft = this.getState();
     mutator(draft);
-    if (JSON.stringify(draft) === JSON.stringify(this.state)) return this.getState();
+    if (JSON.stringify(draft) === JSON.stringify(this.state)) {
+      if (pulled) this.emit();
+      return this.getState();
+    }
     draft.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.state = draft;
     this.writeAtomic(draft);
@@ -251,22 +444,22 @@ function mergePresets(existing) {
 }
 
 // server/workspace.ts
-var execFileAsync = promisify(execFile);
+var execFileAsync = promisify(execFile2);
 function resolveSafePath(workspaceRoot, relPath) {
   if (!relPath || typeof relPath !== "string") return null;
   const cleanRel = relPath.replace(/^\/+/, "");
-  const rootAbs = path2.resolve(workspaceRoot);
-  const candidate = path2.resolve(rootAbs, cleanRel);
-  const rel = path2.relative(rootAbs, candidate);
-  if (rel === ".." || rel.startsWith(`..${path2.sep}`) || path2.isAbsolute(rel)) {
+  const rootAbs = path3.resolve(workspaceRoot);
+  const candidate = path3.resolve(rootAbs, cleanRel);
+  const rel = path3.relative(rootAbs, candidate);
+  if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
     return null;
   }
-  if (fs2.existsSync(candidate)) {
+  if (fs3.existsSync(candidate)) {
     try {
-      const realRoot = fs2.realpathSync(rootAbs);
-      const realTarget = fs2.realpathSync(candidate);
-      const realRel = path2.relative(realRoot, realTarget);
-      if (realRel === ".." || realRel.startsWith(`..${path2.sep}`) || path2.isAbsolute(realRel)) {
+      const realRoot = fs3.realpathSync(rootAbs);
+      const realTarget = fs3.realpathSync(candidate);
+      const realRel = path3.relative(realRoot, realTarget);
+      if (realRel === ".." || realRel.startsWith(`..${path3.sep}`) || path3.isAbsolute(realRel)) {
         return null;
       }
     } catch {
@@ -276,7 +469,7 @@ function resolveSafePath(workspaceRoot, relPath) {
   return candidate;
 }
 function toPosixRel(workspaceRoot, absPath) {
-  return path2.relative(path2.resolve(workspaceRoot), path2.resolve(absPath)).split(path2.sep).join("/");
+  return path3.relative(path3.resolve(workspaceRoot), path3.resolve(absPath)).split(path3.sep).join("/");
 }
 function parseRate(rateStr) {
   if (!rateStr) return 0;
@@ -302,8 +495,8 @@ function formatBytes(bytes) {
 }
 async function probeMedia(workspaceRoot, relPath) {
   const absPath = resolveSafePath(workspaceRoot, relPath);
-  if (!absPath || !fs2.existsSync(absPath)) return null;
-  const stat = fs2.statSync(absPath);
+  if (!absPath || !fs3.existsSync(absPath)) return null;
+  const stat = fs3.statSync(absPath);
   if (!stat.isFile()) return null;
   try {
     const { stdout } = await execFileAsync(
@@ -350,32 +543,32 @@ async function probeMedia(workspaceRoot, relPath) {
   }
 }
 function listFilesShallow(dirPath) {
-  if (!fs2.existsSync(dirPath)) return [];
+  if (!fs3.existsSync(dirPath)) return [];
   try {
-    return fs2.readdirSync(dirPath, { withFileTypes: true }).filter((d) => !d.name.startsWith(".") && d.isFile()).map((d) => path2.join(dirPath, d.name));
+    return fs3.readdirSync(dirPath, { withFileTypes: true }).filter((d) => !d.name.startsWith(".") && d.isFile()).map((d) => path3.join(dirPath, d.name));
   } catch {
     return [];
   }
 }
 function listFilesRecursive(dirPath, maxDepth = 3, depth = 0) {
-  if (depth > maxDepth || !fs2.existsSync(dirPath)) return [];
+  if (depth > maxDepth || !fs3.existsSync(dirPath)) return [];
   let entries;
   try {
-    entries = fs2.readdirSync(dirPath, { withFileTypes: true });
+    entries = fs3.readdirSync(dirPath, { withFileTypes: true });
   } catch {
     return [];
   }
   const out = [];
   for (const e of entries) {
     if (e.name.startsWith(".")) continue;
-    const p = path2.join(dirPath, e.name);
+    const p = path3.join(dirPath, e.name);
     if (e.isFile()) out.push(p);
     else if (e.isDirectory()) out.push(...listFilesRecursive(p, maxDepth, depth + 1));
   }
   return out;
 }
 function deriveProjectIdFromStem(filename) {
-  let stripped = path2.basename(filename, path2.extname(filename));
+  let stripped = path3.basename(filename, path3.extname(filename));
   const suffixRe = /_(storyboard|a[1-3]|v[1-8]|master|editorial_light|hybrid_zoomed|hybrid_unzoomed|zoomed|unzoomed|marubadi|story|reel|cover|thumb_9x16)$/i;
   while (suffixRe.test(stripped)) {
     stripped = stripped.replace(suffixRe, "");
@@ -396,22 +589,22 @@ function humanTitle(id) {
 }
 function discoverAndSyncProjects(draft) {
   const root = draft.activeWorkspace;
-  if (!root || !fs2.existsSync(root)) return;
-  const exportDir = path2.join(root, "export");
-  const rawDir = path2.join(root, "raw_footage");
-  const scratchDir = path2.join(root, "scratch");
-  const thumbDir = path2.join(exportDir, "thumbnails");
-  const assetsDir = path2.join(root, "assets");
-  const referenceDir = path2.join(root, "reference");
+  if (!root || !fs3.existsSync(root)) return;
+  const exportDir = path3.join(root, "export");
+  const rawDir = path3.join(root, "raw_footage");
+  const scratchDir = path3.join(root, "scratch");
+  const thumbDir = path3.join(exportDir, "thumbnails");
+  const assetsDir = path3.join(root, "assets");
+  const referenceDir = path3.join(root, "reference");
   const rawFilesAll = listFilesRecursive(rawDir, 2).filter((f) => /\.(mp4|mov|mkv|webm|mp3|wav|m4a|jpg|jpeg|png)$/i.test(f));
   const exportFiles = listFilesRecursive(exportDir, 2);
   const thumbFiles = listFilesShallow(thumbDir).filter((f) => /\.(jpg|jpeg|png|webp)$/i.test(f));
   const allAssetsRel = listFilesRecursive(assetsDir, 3).map((f) => toPosixRel(root, f)).sort();
   const refDirs = [
     referenceDir,
-    path2.join(root, "prompts"),
-    path2.join(root, "styles"),
-    path2.join(root, "templates")
+    path3.join(root, "prompts"),
+    path3.join(root, "styles"),
+    path3.join(root, "templates")
   ];
   const allRefsRel = Array.from(
     new Set(refDirs.flatMap((d) => listFilesRecursive(d, 3).map((f) => toPosixRel(root, f))))
@@ -423,9 +616,9 @@ function discoverAndSyncProjects(draft) {
   for (const f of [...sbHtmls, ...sbJsons, ...exportVideos]) {
     projectIds.add(deriveProjectIdFromStem(f));
   }
-  if (fs2.existsSync(scratchDir)) {
+  if (fs3.existsSync(scratchDir)) {
     try {
-      for (const d of fs2.readdirSync(scratchDir, { withFileTypes: true })) {
+      for (const d of fs3.readdirSync(scratchDir, { withFileTypes: true })) {
         if (!d.isDirectory() || d.name.startsWith(".")) continue;
         const pid = d.name.replace(/_(build|reel|gawx)$/i, "");
         if (pid) projectIds.add(pid);
@@ -438,10 +631,10 @@ function discoverAndSyncProjects(draft) {
     if (!pid) continue;
     const prefix = pid.toLowerCase();
     let sbMeta = null;
-    const matchingJsons = sbJsons.filter((f) => path2.basename(f).toLowerCase().startsWith(prefix));
+    const matchingJsons = sbJsons.filter((f) => path3.basename(f).toLowerCase().startsWith(prefix));
     if (matchingJsons[0]) {
       try {
-        sbMeta = JSON.parse(fs2.readFileSync(matchingJsons[0], "utf-8"));
+        sbMeta = JSON.parse(fs3.readFileSync(matchingJsons[0], "utf-8"));
       } catch {
         sbMeta = null;
       }
@@ -450,32 +643,32 @@ function discoverAndSyncProjects(draft) {
     const sbTitle = typeof sbMeta?.title === "string" ? sbMeta.title : humanTitle(pid);
     const mode = existing?.mode ?? guessModeFromProject(pid, sbTitle, sbMeta);
     const proj = existing ? { ...existing, title: existing.title || sbTitle } : createEmptyProject(pid, sbTitle, mode);
-    const masters = exportVideos.filter((f) => path2.basename(f).toLowerCase().startsWith(prefix)).map((f) => toPosixRel(root, f)).sort();
+    const masters = exportVideos.filter((f) => path3.basename(f).toLowerCase().startsWith(prefix)).map((f) => toPosixRel(root, f)).sort();
     proj.masterVideos = masters;
     proj.previewVideos = exportFiles.filter((f) => /\.(mp4|mov)$/i.test(f) && f.includes("previews") && f.toLowerCase().includes(prefix.split("_")[0])).map((f) => toPosixRel(root, f)).sort();
-    const htmlMatches = sbHtmls.filter((f) => path2.basename(f).toLowerCase().startsWith(prefix));
+    const htmlMatches = sbHtmls.filter((f) => path3.basename(f).toLowerCase().startsWith(prefix));
     proj.storyboards = htmlMatches.map((hf) => {
       const relH = toPosixRel(root, hf);
       const pairedJson = hf.replace(/\.html$/i, ".json");
-      const relJ = fs2.existsSync(pairedJson) ? toPosixRel(root, pairedJson) : void 0;
+      const relJ = fs3.existsSync(pairedJson) ? toPosixRel(root, pairedJson) : void 0;
       return { htmlPath: relH, jsonPath: relJ, title: sbTitle };
     });
-    proj.thumbnails = thumbFiles.filter((f) => path2.basename(f).toLowerCase().startsWith(prefix)).map((f) => toPosixRel(root, f)).sort();
+    proj.thumbnails = thumbFiles.filter((f) => path3.basename(f).toLowerCase().startsWith(prefix)).map((f) => toPosixRel(root, f)).sort();
     const svgSet = new Set(
       (proj.svgAssets ?? []).filter((rel) => {
         const resolved = resolveSafePath(root, rel);
-        return Boolean(resolved && fs2.existsSync(resolved));
+        return Boolean(resolved && fs3.existsSync(resolved));
       })
     );
     for (const tf of listFilesShallow(thumbDir)) {
-      if (tf.toLowerCase().endsWith(".svg") && path2.basename(tf).toLowerCase().startsWith(prefix)) {
+      if (tf.toLowerCase().endsWith(".svg") && path3.basename(tf).toLowerCase().startsWith(prefix)) {
         svgSet.add(toPosixRel(root, tf));
       }
     }
     const scratchCandidates = [
-      path2.join(scratchDir, `${pid}_build`),
-      path2.join(scratchDir, `${pid}_reel`),
-      path2.join(scratchDir, pid)
+      path3.join(scratchDir, `${pid}_build`),
+      path3.join(scratchDir, `${pid}_reel`),
+      path3.join(scratchDir, pid)
     ];
     const colorSyncs = [];
     const sheets = [];
@@ -485,15 +678,15 @@ function discoverAndSyncProjects(draft) {
     let scratchDirRel;
     let scratchSizeBytes = 0;
     for (const sc of scratchCandidates) {
-      if (!fs2.existsSync(sc)) continue;
+      if (!fs3.existsSync(sc)) continue;
       if (!scratchDirRel) scratchDirRel = toPosixRel(root, sc);
       const files = listFilesRecursive(sc, 2);
       for (const f of files) {
         try {
-          scratchSizeBytes += fs2.statSync(f).size;
+          scratchSizeBytes += fs3.statSync(f).size;
         } catch {
         }
-        const bn = path2.basename(f).toLowerCase();
+        const bn = path3.basename(f).toLowerCase();
         const rel = toPosixRel(root, f);
         if (bn.endsWith("colorsync_rec709.mov") || bn.includes("colorsync") && bn.endsWith(".mov")) {
           colorSyncs.push(rel);
@@ -502,7 +695,7 @@ function discoverAndSyncProjects(draft) {
           if (!offsetsPath || bn === "full_segment_offsets.json") {
             offsetsPath = rel;
             try {
-              const offObj = JSON.parse(fs2.readFileSync(f, "utf-8"));
+              const offObj = JSON.parse(fs3.readFileSync(f, "utf-8"));
               if (offObj.source) sourceFromOffsets = offObj.source;
             } catch {
             }
@@ -514,14 +707,14 @@ function discoverAndSyncProjects(draft) {
         if (f.includes("full_web") && bn.endsWith(".html")) {
           rendererHtmlPath = rel;
         }
-        if (bn.endsWith(".svg") && (f.includes(`${path2.sep}layers${path2.sep}`) || f.includes(`${path2.sep}thumb_refs${path2.sep}`))) {
+        if (bn.endsWith(".svg") && (f.includes(`${path3.sep}layers${path3.sep}`) || f.includes(`${path3.sep}thumb_refs${path3.sep}`))) {
           svgSet.add(rel);
         }
       }
     }
-    const postersDir = path2.join(exportDir, "posters");
+    const postersDir = path3.join(exportDir, "posters");
     for (const pf of listFilesShallow(postersDir)) {
-      if (path2.basename(pf).toLowerCase().includes(prefix.split("_")[0])) {
+      if (path3.basename(pf).toLowerCase().includes(prefix.split("_")[0])) {
         sheets.push(toPosixRel(root, pf));
       }
     }
@@ -538,28 +731,28 @@ function discoverAndSyncProjects(draft) {
     }
     proj.offsetsPath = offsetsPath;
     proj.rendererHtmlPath = rendererHtmlPath;
-    const rawMatches = new Set(proj.rawFiles.filter((r) => Boolean(resolveSafePath(root, r) && fs2.existsSync(resolveSafePath(root, r)))));
+    const rawMatches = new Set(proj.rawFiles.filter((r) => Boolean(resolveSafePath(root, r) && fs3.existsSync(resolveSafePath(root, r)))));
     if (typeof sbMeta?.source_clip === "string") {
       const resolved = resolveSafePath(root, sbMeta.source_clip);
-      if (resolved && fs2.existsSync(resolved)) {
+      if (resolved && fs3.existsSync(resolved)) {
         const rel = toPosixRel(root, resolved);
         rawMatches.add(rel);
         linkedRawRelPaths.add(rel);
       }
     }
     if (sourceFromOffsets) {
-      const candidate = resolveSafePath(root, path2.join("raw_footage", sourceFromOffsets));
-      if (candidate && fs2.existsSync(candidate)) {
+      const candidate = resolveSafePath(root, path3.join("raw_footage", sourceFromOffsets));
+      if (candidate && fs3.existsSync(candidate)) {
         const rel = toPosixRel(root, candidate);
         rawMatches.add(rel);
         linkedRawRelPaths.add(rel);
       }
     }
     proj.rawFiles = Array.from(rawMatches).sort();
-    const refSpeaker = path2.join(scratchDir, `${pid}_build`, "thumb_refs", "ref_speaker.jpg");
-    const refBroll = path2.join(scratchDir, `${pid}_build`, "thumb_refs", "ref_broll.jpg");
-    if (fs2.existsSync(refSpeaker)) proj.publishMeta.speakerRefPath = toPosixRel(root, refSpeaker);
-    if (fs2.existsSync(refBroll)) proj.publishMeta.brollRefPath = toPosixRel(root, refBroll);
+    const refSpeaker = path3.join(scratchDir, `${pid}_build`, "thumb_refs", "ref_speaker.jpg");
+    const refBroll = path3.join(scratchDir, `${pid}_build`, "thumb_refs", "ref_broll.jpg");
+    if (fs3.existsSync(refSpeaker)) proj.publishMeta.speakerRefPath = toPosixRel(root, refSpeaker);
+    if (fs3.existsSync(refBroll)) proj.publishMeta.brollRefPath = toPosixRel(root, refBroll);
     if (!proj.publishMeta.selectedThumbnailPath && proj.thumbnails[0]) {
       proj.publishMeta.selectedThumbnailPath = proj.thumbnails[0];
     }
@@ -570,7 +763,7 @@ function discoverAndSyncProjects(draft) {
     for (const rel of unlinkedRaw) {
       const baseId = deriveProjectIdFromStem(rel);
       if (!draft.projects[baseId]) {
-        const p = createEmptyProject(baseId, `Raw \xB7 ${path2.basename(rel)}`, 1);
+        const p = createEmptyProject(baseId, `Raw \xB7 ${path3.basename(rel)}`, 1);
         p.rawFiles = [rel];
         draft.projects[baseId] = p;
       } else if (!draft.projects[baseId].rawFiles.includes(rel)) {
@@ -618,38 +811,38 @@ function expandHomeDir(inputPath) {
   const trimmed = inputPath.trim();
   if (trimmed === "~") return os.homedir();
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return path2.resolve(os.homedir(), trimmed.slice(2));
+    return path3.resolve(os.homedir(), trimmed.slice(2));
   }
-  return path2.resolve(trimmed);
+  return path3.resolve(trimmed);
 }
 function ensureWorkspaceStructure(workspaceRoot) {
   const created = [];
-  if (!fs2.existsSync(workspaceRoot)) {
-    fs2.mkdirSync(workspaceRoot, { recursive: true });
+  if (!fs3.existsSync(workspaceRoot)) {
+    fs3.mkdirSync(workspaceRoot, { recursive: true });
     created.push(".");
   }
   for (const relDir of WORKSPACE_SKELETON_DIRS) {
     const abs = resolveSafePath(workspaceRoot, relDir);
-    if (abs && !fs2.existsSync(abs)) {
-      fs2.mkdirSync(abs, { recursive: true });
+    if (abs && !fs3.existsSync(abs)) {
+      fs3.mkdirSync(abs, { recursive: true });
       created.push(relDir);
     }
   }
   return created;
 }
 function measureDirUsage(absDir) {
-  if (!fs2.existsSync(absDir)) return { bytes: 0, fileCount: 0 };
+  if (!fs3.existsSync(absDir)) return { bytes: 0, fileCount: 0 };
   let bytes = 0;
   let fileCount = 0;
   let entries;
   try {
-    entries = fs2.readdirSync(absDir, { withFileTypes: true });
+    entries = fs3.readdirSync(absDir, { withFileTypes: true });
   } catch {
     return { bytes: 0, fileCount: 0 };
   }
   for (const e of entries) {
     if (e.name === ".DS_Store") continue;
-    const p = path2.join(absDir, e.name);
+    const p = path3.join(absDir, e.name);
     if (e.isDirectory()) {
       const sub = measureDirUsage(p);
       bytes += sub.bytes;
@@ -657,7 +850,7 @@ function measureDirUsage(absDir) {
     } else if (e.isFile() || e.isSymbolicLink()) {
       fileCount++;
       try {
-        bytes += fs2.lstatSync(p).size;
+        bytes += fs3.lstatSync(p).size;
       } catch {
       }
     }
@@ -665,9 +858,9 @@ function measureDirUsage(absDir) {
   return { bytes, fileCount };
 }
 function listStrayRootMedia(workspaceRoot) {
-  if (!fs2.existsSync(workspaceRoot)) return [];
+  if (!fs3.existsSync(workspaceRoot)) return [];
   try {
-    return fs2.readdirSync(workspaceRoot, { withFileTypes: true }).filter((e) => e.isFile() && ROOT_MEDIA_RE.test(e.name)).map((e) => path2.join(workspaceRoot, e.name));
+    return fs3.readdirSync(workspaceRoot, { withFileTypes: true }).filter((e) => e.isFile() && ROOT_MEDIA_RE.test(e.name)).map((e) => path3.join(workspaceRoot, e.name));
   } catch {
     return [];
   }
@@ -677,8 +870,8 @@ function listDsStoreFiles(workspaceRoot) {
   for (const rel of DS_STORE_DIRS) {
     const dir = rel === "." ? workspaceRoot : resolveSafePath(workspaceRoot, rel);
     if (!dir) continue;
-    const ds = path2.join(dir, ".DS_Store");
-    if (fs2.existsSync(ds)) out.push(ds);
+    const ds = path3.join(dir, ".DS_Store");
+    if (fs3.existsSync(ds)) out.push(ds);
   }
   return out;
 }
@@ -693,7 +886,7 @@ function getWorkspaceCleanupUsage(workspaceRoot) {
   const tmpUsage = safeMeasure("tmp");
   const pycache = safeMeasure("scripts/__pycache__");
   const rootMedia = listStrayRootMedia(workspaceRoot);
-  const rootMediaBytes = rootMedia.reduce((acc, p) => acc + (fs2.existsSync(p) ? fs2.statSync(p).size : 0), 0);
+  const rootMediaBytes = rootMedia.reduce((acc, p) => acc + (fs3.existsSync(p) ? fs3.statSync(p).size : 0), 0);
   const refs = safeMeasure("reference");
   const prompts = safeMeasure("prompts");
   return [
@@ -740,23 +933,23 @@ function getWorkspaceCleanupUsage(workspaceRoot) {
   ];
 }
 function emptyDirectoryContents(absDir) {
-  if (!fs2.existsSync(absDir)) return { freedBytes: 0, removedCount: 0 };
+  if (!fs3.existsSync(absDir)) return { freedBytes: 0, removedCount: 0 };
   let freedBytes = 0;
   let removedCount = 0;
-  for (const entry of fs2.readdirSync(absDir, { withFileTypes: true })) {
-    const childAbs = path2.join(absDir, entry.name);
+  for (const entry of fs3.readdirSync(absDir, { withFileTypes: true })) {
+    const childAbs = path3.join(absDir, entry.name);
     if (entry.isDirectory()) {
       const sub = measureDirUsage(childAbs);
       freedBytes += sub.bytes;
       removedCount += Math.max(1, sub.fileCount);
     } else if (entry.name !== ".DS_Store") {
       try {
-        freedBytes += fs2.lstatSync(childAbs).size;
+        freedBytes += fs3.lstatSync(childAbs).size;
       } catch {
       }
       removedCount++;
     }
-    fs2.rmSync(childAbs, { recursive: true, force: true });
+    fs3.rmSync(childAbs, { recursive: true, force: true });
   }
   return { freedBytes, removedCount };
 }
@@ -781,23 +974,23 @@ function cleanWorkspaceBuckets(workspaceRoot, targets, draft, pruneEmptyProjects
   if (targetSet.has("temp_misc")) {
     wipeRelDir("tmp");
     const pycacheAbs = resolveSafePath(workspaceRoot, "scripts/__pycache__");
-    if (pycacheAbs && fs2.existsSync(pycacheAbs)) {
+    if (pycacheAbs && fs3.existsSync(pycacheAbs)) {
       const sub = measureDirUsage(pycacheAbs);
       freedBytes += sub.bytes;
       removedCount += Math.max(1, sub.fileCount);
-      fs2.rmSync(pycacheAbs, { recursive: true, force: true });
+      fs3.rmSync(pycacheAbs, { recursive: true, force: true });
     }
     for (const mediaAbs of listStrayRootMedia(workspaceRoot)) {
       try {
-        freedBytes += fs2.statSync(mediaAbs).size;
-        fs2.unlinkSync(mediaAbs);
+        freedBytes += fs3.statSync(mediaAbs).size;
+        fs3.unlinkSync(mediaAbs);
         removedCount++;
       } catch {
       }
     }
     for (const dsAbs of listDsStoreFiles(workspaceRoot)) {
       try {
-        fs2.unlinkSync(dsAbs);
+        fs3.unlinkSync(dsAbs);
       } catch {
       }
     }
@@ -805,19 +998,19 @@ function cleanWorkspaceBuckets(workspaceRoot, targets, draft, pruneEmptyProjects
   ensureWorkspaceStructure(workspaceRoot);
   if (draft.activeVideoPath) {
     const abs = resolveSafePath(workspaceRoot, draft.activeVideoPath);
-    if (!abs || !fs2.existsSync(abs)) draft.activeVideoPath = void 0;
+    if (!abs || !fs3.existsSync(abs)) draft.activeVideoPath = void 0;
   }
   if (draft.compareVideoPath) {
     const abs = resolveSafePath(workspaceRoot, draft.compareVideoPath);
-    if (!abs || !fs2.existsSync(abs)) draft.compareVideoPath = void 0;
+    if (!abs || !fs3.existsSync(abs)) draft.compareVideoPath = void 0;
   }
   if (draft.activeStoryboardPath) {
     const abs = resolveSafePath(workspaceRoot, draft.activeStoryboardPath);
-    if (!abs || !fs2.existsSync(abs)) draft.activeStoryboardPath = void 0;
+    if (!abs || !fs3.existsSync(abs)) draft.activeStoryboardPath = void 0;
   }
   const existsRel = (rel) => {
     const abs = resolveSafePath(workspaceRoot, rel);
-    return Boolean(abs && fs2.existsSync(abs));
+    return Boolean(abs && fs3.existsSync(abs));
   };
   for (const p of Object.values(draft.projects)) {
     p.rawFiles = p.rawFiles.filter(existsRel);
@@ -837,23 +1030,23 @@ function cleanWorkspaceBuckets(workspaceRoot, targets, draft, pruneEmptyProjects
     }
     if (p.publishMeta.selectedThumbnailPath) {
       const abs = resolveSafePath(workspaceRoot, p.publishMeta.selectedThumbnailPath);
-      if (!abs || !fs2.existsSync(abs)) p.publishMeta.selectedThumbnailPath = void 0;
+      if (!abs || !fs3.existsSync(abs)) p.publishMeta.selectedThumbnailPath = void 0;
     }
     if (p.publishMeta.layeredSvgPath) {
       const abs = resolveSafePath(workspaceRoot, p.publishMeta.layeredSvgPath);
-      if (!abs || !fs2.existsSync(abs)) p.publishMeta.layeredSvgPath = void 0;
+      if (!abs || !fs3.existsSync(abs)) p.publishMeta.layeredSvgPath = void 0;
     }
     if (p.publishMeta.speakerRefPath) {
       const abs = resolveSafePath(workspaceRoot, p.publishMeta.speakerRefPath);
-      if (!abs || !fs2.existsSync(abs)) p.publishMeta.speakerRefPath = void 0;
+      if (!abs || !fs3.existsSync(abs)) p.publishMeta.speakerRefPath = void 0;
     }
     if (p.publishMeta.brollRefPath) {
       const abs = resolveSafePath(workspaceRoot, p.publishMeta.brollRefPath);
-      if (!abs || !fs2.existsSync(abs)) p.publishMeta.brollRefPath = void 0;
+      if (!abs || !fs3.existsSync(abs)) p.publishMeta.brollRefPath = void 0;
     }
     if (p.publishMeta.maskPngPath) {
       const abs = resolveSafePath(workspaceRoot, p.publishMeta.maskPngPath);
-      if (!abs || !fs2.existsSync(abs)) p.publishMeta.maskPngPath = void 0;
+      if (!abs || !fs3.existsSync(abs)) p.publishMeta.maskPngPath = void 0;
     }
   }
   discoverAndSyncProjects(draft);
@@ -904,9 +1097,9 @@ function loadProjectTimeline(workspaceRoot, proj) {
   let totalFrames = 0;
   if (proj.offsetsPath) {
     const absOff = resolveSafePath(workspaceRoot, proj.offsetsPath);
-    if (absOff && fs2.existsSync(absOff)) {
+    if (absOff && fs3.existsSync(absOff)) {
       try {
-        const parsed = JSON.parse(fs2.readFileSync(absOff, "utf-8"));
+        const parsed = JSON.parse(fs3.readFileSync(absOff, "utf-8"));
         segments = parsed.segments ?? [];
         speed = parsed.speed ?? 1;
         totalSec = parsed.total_sec ?? (segments.at(-1)?.edit_end || 0);
@@ -920,9 +1113,9 @@ function loadProjectTimeline(workspaceRoot, proj) {
   const foleyCues = [];
   if (proj.rendererHtmlPath) {
     const absHtml = resolveSafePath(workspaceRoot, proj.rendererHtmlPath);
-    if (absHtml && fs2.existsSync(absHtml)) {
+    if (absHtml && fs3.existsSync(absHtml)) {
       try {
-        const html = fs2.readFileSync(absHtml, "utf-8");
+        const html = fs3.readFileSync(absHtml, "utf-8");
         const subsMatch = html.match(/const\s+FULL_SUBS_RAW\s*=\s*(\[[\s\S]*?\n\]);/);
         if (subsMatch) {
           const itemRegex = /\{\s*s:\s*([0-9.]+)\s*,\s*e:\s*([0-9.]+)\s*,\s*text:\s*"((?:[^"\\]|\\.)*)"(?:\s*,\s*hl:\s*"((?:[^"\\]|\\.)*)")?\s*,?\s*\}/g;
@@ -971,7 +1164,7 @@ function loadProjectTimeline(workspaceRoot, proj) {
 }
 
 // server/mediaServer.ts
-var execFileAsync2 = promisify2(execFile2);
+var execFileAsync2 = promisify2(execFile3);
 var MIME_MAP = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -999,7 +1192,7 @@ var MIME_MAP = {
   ".ttf": "font/ttf"
 };
 function getMime(filePath) {
-  return MIME_MAP[path3.extname(filePath).toLowerCase()] || "application/octet-stream";
+  return MIME_MAP[path4.extname(filePath).toLowerCase()] || "application/octet-stream";
 }
 function parseCookies(cookieHeader) {
   const out = {};
@@ -1013,13 +1206,13 @@ function parseCookies(cookieHeader) {
   return out;
 }
 function sanitizeFilename(name) {
-  const base = path3.basename(name).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const base = path4.basename(name).replace(/[^a-zA-Z0-9._-]+/g, "_");
   return base.replace(/^\.+/, "") || `clip_${Date.now()}.mp4`;
 }
 async function startMediaServer(store, dataDir, preferredPort = 47821) {
-  const token = crypto.randomBytes(24).toString("hex");
-  const cacheDir = path3.join(dataDir, "cache");
-  fs3.mkdirSync(cacheDir, { recursive: true });
+  const token = crypto2.randomBytes(24).toString("hex");
+  const cacheDir = path4.join(dataDir, "cache");
+  fs4.mkdirSync(cacheDir, { recursive: true });
   const sseClients = /* @__PURE__ */ new Set();
   const watchers = [];
   let watchTimer = null;
@@ -1050,19 +1243,19 @@ data: ${JSON.stringify(payload)}
     }
     const watchTargets = [
       workspaceRoot,
-      path3.join(workspaceRoot, "raw_footage"),
-      path3.join(workspaceRoot, "assets"),
-      path3.join(workspaceRoot, "reference"),
-      path3.join(workspaceRoot, "prompts"),
-      path3.join(workspaceRoot, "styles"),
-      path3.join(workspaceRoot, "templates"),
-      path3.join(workspaceRoot, "export"),
-      path3.join(workspaceRoot, "export", "thumbnails")
+      path4.join(workspaceRoot, "raw_footage"),
+      path4.join(workspaceRoot, "assets"),
+      path4.join(workspaceRoot, "reference"),
+      path4.join(workspaceRoot, "prompts"),
+      path4.join(workspaceRoot, "styles"),
+      path4.join(workspaceRoot, "templates"),
+      path4.join(workspaceRoot, "export"),
+      path4.join(workspaceRoot, "export", "thumbnails")
     ];
     for (const dir of watchTargets) {
-      if (!fs3.existsSync(dir)) continue;
+      if (!fs4.existsSync(dir)) continue;
       try {
-        const w = fs3.watch(dir, { persistent: false }, () => {
+        const w = fs4.watch(dir, { persistent: false }, () => {
           if (watchTimer) clearTimeout(watchTimer);
           watchTimer = setTimeout(() => {
             store.update((draft) => {
@@ -1130,10 +1323,10 @@ data: ${JSON.stringify(payload)}
     const workspaceRoot = store.getState().activeWorkspace;
     const rawRel = decodeURIComponent(url.pathname.slice(4));
     const absPath = resolveSafePath(workspaceRoot, rawRel);
-    if (!absPath || !fs3.existsSync(absPath)) {
+    if (!absPath || !fs4.existsSync(absPath)) {
       return sendJson(res, 404, { error: "Not found" });
     }
-    const stat = fs3.statSync(absPath);
+    const stat = fs4.statSync(absPath);
     if (!stat.isFile()) {
       return sendJson(res, 404, { error: "Not a file" });
     }
@@ -1169,7 +1362,7 @@ data: ${JSON.stringify(payload)}
         "Content-Range": `bytes ${start}-${end}/${total}`,
         "Content-Length": chunkLen
       });
-      fs3.createReadStream(absPath, { start, end }).pipe(res);
+      fs4.createReadStream(absPath, { start, end }).pipe(res);
       return;
     }
     res.writeHead(200, { ...headers, "Content-Length": total });
@@ -1177,7 +1370,7 @@ data: ${JSON.stringify(payload)}
       res.end();
       return;
     }
-    fs3.createReadStream(absPath).pipe(res);
+    fs4.createReadStream(absPath).pipe(res);
   };
   const handleUpload = async (req, res, url) => {
     if (!isAuthorized(req, url)) {
@@ -1192,33 +1385,33 @@ data: ${JSON.stringify(payload)}
     if (!dirAbs) {
       return sendJson(res, 403, { error: "Invalid target directory" });
     }
-    fs3.mkdirSync(dirAbs, { recursive: true });
+    fs4.mkdirSync(dirAbs, { recursive: true });
     let filename = sanitizeFilename(rawName);
-    let destAbs = resolveSafePath(workspaceRoot, path3.join(targetDir, filename));
+    let destAbs = resolveSafePath(workspaceRoot, path4.join(targetDir, filename));
     if (!destAbs) return sendJson(res, 403, { error: "Invalid filename" });
-    if (!overwrite && fs3.existsSync(destAbs)) {
-      const ext = path3.extname(filename);
-      const stem = path3.basename(filename, ext);
+    if (!overwrite && fs4.existsSync(destAbs)) {
+      const ext = path4.extname(filename);
+      const stem = path4.basename(filename, ext);
       let idx = 2;
-      while (fs3.existsSync(destAbs)) {
+      while (fs4.existsSync(destAbs)) {
         filename = `${stem}_${idx}${ext}`;
-        destAbs = resolveSafePath(workspaceRoot, path3.join(targetDir, filename));
+        destAbs = resolveSafePath(workspaceRoot, path4.join(targetDir, filename));
         idx++;
       }
     }
     const tmpPath = `${destAbs}.part.${Date.now()}`;
     try {
       await new Promise((resolve, reject) => {
-        const ws = fs3.createWriteStream(tmpPath);
+        const ws = fs4.createWriteStream(tmpPath);
         req.pipe(ws);
         ws.on("finish", () => resolve());
         ws.on("error", reject);
         req.on("error", reject);
       });
-      fs3.renameSync(tmpPath, destAbs);
+      fs4.renameSync(tmpPath, destAbs);
     } catch (err) {
       try {
-        fs3.rmSync(tmpPath, { force: true });
+        fs4.rmSync(tmpPath, { force: true });
       } catch {
       }
       return sendJson(res, 500, { error: `Upload failed: ${err instanceof Error ? err.message : String(err)}` });
@@ -1249,15 +1442,15 @@ data: ${JSON.stringify(payload)}
     const buckets = Math.min(800, Math.max(80, Number(url.searchParams.get("buckets") || 320)));
     const workspaceRoot = store.getState().activeWorkspace;
     const absPath = resolveSafePath(workspaceRoot, relPath);
-    if (!absPath || !fs3.existsSync(absPath)) {
+    if (!absPath || !fs4.existsSync(absPath)) {
       return sendJson(res, 404, { error: "Media file not found" });
     }
-    const stat = fs3.statSync(absPath);
-    const key = crypto.createHash("sha256").update(`${absPath}:${stat.mtimeMs}:${stat.size}:${buckets}`).digest("hex").slice(0, 20);
-    const cacheFile = path3.join(cacheDir, `wave_${key}.json`);
-    if (fs3.existsSync(cacheFile)) {
+    const stat = fs4.statSync(absPath);
+    const key = crypto2.createHash("sha256").update(`${absPath}:${stat.mtimeMs}:${stat.size}:${buckets}`).digest("hex").slice(0, 20);
+    const cacheFile = path4.join(cacheDir, `wave_${key}.json`);
+    if (fs4.existsSync(cacheFile)) {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      fs3.createReadStream(cacheFile).pipe(res);
+      fs4.createReadStream(cacheFile).pipe(res);
       return;
     }
     try {
@@ -1314,7 +1507,7 @@ data: ${JSON.stringify(payload)}
         silences.push({ s: Number(silStart.toFixed(2)), e: Number(durationSec.toFixed(2)) });
       }
       const payload = { relPath, durationSec: Number(durationSec.toFixed(3)), buckets, peaks, silences };
-      fs3.writeFileSync(cacheFile, JSON.stringify(payload), "utf-8");
+      fs4.writeFileSync(cacheFile, JSON.stringify(payload), "utf-8");
       return sendJson(res, 200, payload);
     } catch (err) {
       return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -1327,13 +1520,13 @@ data: ${JSON.stringify(payload)}
     const dur = Math.min(60, Math.max(1, Number(url.searchParams.get("dur") || 12)));
     const workspaceRoot = store.getState().activeWorkspace;
     const absPath = resolveSafePath(workspaceRoot, relPath);
-    if (!absPath || !fs3.existsSync(absPath)) {
+    if (!absPath || !fs4.existsSync(absPath)) {
       return sendJson(res, 404, { error: "Media file not found" });
     }
-    const stat = fs3.statSync(absPath);
-    const key = crypto.createHash("sha256").update(`${absPath}:${stat.mtimeMs}:${start.toFixed(2)}:${dur.toFixed(2)}`).digest("hex").slice(0, 20);
-    const outMp3 = path3.join(cacheDir, `slice_${key}.mp3`);
-    if (!fs3.existsSync(outMp3)) {
+    const stat = fs4.statSync(absPath);
+    const key = crypto2.createHash("sha256").update(`${absPath}:${stat.mtimeMs}:${start.toFixed(2)}:${dur.toFixed(2)}`).digest("hex").slice(0, 20);
+    const outMp3 = path4.join(cacheDir, `slice_${key}.mp3`);
+    if (!fs4.existsSync(outMp3)) {
       try {
         await execFileAsync2(
           "ffmpeg",
@@ -1344,13 +1537,13 @@ data: ${JSON.stringify(payload)}
         return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
     }
-    const mp3Stat = fs3.statSync(outMp3);
+    const mp3Stat = fs4.statSync(outMp3);
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
       "Content-Length": mp3Stat.size,
       "Accept-Ranges": "bytes"
     });
-    fs3.createReadStream(outMp3).pipe(res);
+    fs4.createReadStream(outMp3).pipe(res);
   };
   const handleLoudness = async (req, res, url) => {
     if (!isAuthorized(req, url)) return sendJson(res, 401, { error: "unauthorized" });
@@ -1363,16 +1556,16 @@ data: ${JSON.stringify(payload)}
     const durSec = hasDur ? Math.min(600, Math.max(1, Number(durParam))) : void 0;
     const workspaceRoot = store.getState().activeWorkspace;
     const absPath = resolveSafePath(workspaceRoot, relPath);
-    if (!absPath || !fs3.existsSync(absPath)) {
+    if (!absPath || !fs4.existsSync(absPath)) {
       return sendJson(res, 404, { error: "Media file not found" });
     }
-    const stat = fs3.statSync(absPath);
+    const stat = fs4.statSync(absPath);
     const rangeKey = startSec !== void 0 || durSec !== void 0 ? `:${(startSec ?? 0).toFixed(2)}:${durSec?.toFixed(2) ?? "end"}` : "";
-    const key = crypto.createHash("sha256").update(`lufs:${absPath}:${stat.mtimeMs}:${stat.size}${rangeKey}`).digest("hex").slice(0, 20);
-    const cacheFile = path3.join(cacheDir, `lufs_${key}.json`);
-    if (fs3.existsSync(cacheFile)) {
+    const key = crypto2.createHash("sha256").update(`lufs:${absPath}:${stat.mtimeMs}:${stat.size}${rangeKey}`).digest("hex").slice(0, 20);
+    const cacheFile = path4.join(cacheDir, `lufs_${key}.json`);
+    if (fs4.existsSync(cacheFile)) {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      fs3.createReadStream(cacheFile).pipe(res);
+      fs4.createReadStream(cacheFile).pipe(res);
       return;
     }
     try {
@@ -1393,7 +1586,7 @@ data: ${JSON.stringify(payload)}
         truePeakDbfs: tpMatch ? Number(tpMatch[1]) : null,
         lra: lraMatch ? Number(lraMatch[1]) : null
       };
-      fs3.writeFileSync(cacheFile, JSON.stringify(payload), "utf-8");
+      fs4.writeFileSync(cacheFile, JSON.stringify(payload), "utf-8");
       return sendJson(res, 200, payload);
     } catch (err) {
       return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -1409,15 +1602,15 @@ data: ${JSON.stringify(payload)}
       const projectId = String(body.projectId || store.getState().activeProjectId || "project").replace(/[^a-z0-9_-]/gi, "_");
       const workspaceRoot = store.getState().activeWorkspace;
       const absVideo = resolveSafePath(workspaceRoot, videoPath);
-      if (!absVideo || !fs3.existsSync(absVideo)) {
+      if (!absVideo || !fs4.existsSync(absVideo)) {
         return sendJson(res, 404, { error: "Video not found" });
       }
-      const refDirRel = path3.join("scratch", `${projectId}_build`, "thumb_refs");
+      const refDirRel = path4.join("scratch", `${projectId}_build`, "thumb_refs");
       const refDirAbs = resolveSafePath(workspaceRoot, refDirRel);
       if (!refDirAbs) return sendJson(res, 403, { error: "Invalid reference path" });
-      fs3.mkdirSync(refDirAbs, { recursive: true });
+      fs4.mkdirSync(refDirAbs, { recursive: true });
       const fileName = role === "speaker" || role === "broll" ? `ref_${role}.jpg` : `ref_${role}_${Math.round(timeSec * 100)}.jpg`;
-      const destAbs = path3.join(refDirAbs, fileName);
+      const destAbs = path4.join(refDirAbs, fileName);
       await execFileAsync2(
         "ffmpeg",
         ["-y", "-v", "error", "-ss", timeSec.toFixed(4), "-i", absVideo, "-frames:v", "1", "-q:v", "2", destAbs],
@@ -1445,14 +1638,14 @@ data: ${JSON.stringify(payload)}
     }
     const workspaceRoot = store.getState().activeWorkspace;
     const absPath = resolveSafePath(workspaceRoot, relPath);
-    if (!absPath || !fs3.existsSync(absPath)) {
+    if (!absPath || !fs4.existsSync(absPath)) {
       return sendJson(res, 404, { error: "SVG file not found" });
     }
-    const stat = fs3.statSync(absPath);
+    const stat = fs4.statSync(absPath);
     if (stat.size > 10 * 1024 * 1024) {
       return sendJson(res, 413, { error: "SVG exceeds 10 MiB limit" });
     }
-    const svgText = fs3.readFileSync(absPath, "utf-8");
+    const svgText = fs4.readFileSync(absPath, "utf-8");
     return sendJson(res, 200, { ok: true, relPath, svgText });
   };
   const handleSaveSvg = async (req, res, url) => {
@@ -1471,10 +1664,10 @@ data: ${JSON.stringify(payload)}
       const workspaceRoot = store.getState().activeWorkspace;
       const absPath = resolveSafePath(workspaceRoot, relPath);
       if (!absPath) return sendJson(res, 403, { error: "Path outside workspace" });
-      fs3.mkdirSync(path3.dirname(absPath), { recursive: true });
+      fs4.mkdirSync(path4.dirname(absPath), { recursive: true });
       const tmp = `${absPath}.tmp.${Date.now()}`;
-      fs3.writeFileSync(tmp, svgText, "utf-8");
-      fs3.renameSync(tmp, absPath);
+      fs4.writeFileSync(tmp, svgText, "utf-8");
+      fs4.renameSync(tmp, absPath);
       const cleanRel = toPosixRel(workspaceRoot, absPath);
       store.update((draft) => {
         const p = draft.projects[projectId];
@@ -1506,8 +1699,8 @@ data: ${JSON.stringify(payload)}
       const workspaceRoot = store.getState().activeWorkspace;
       const absPath = resolveSafePath(workspaceRoot, relPath);
       if (!absPath) return sendJson(res, 403, { error: "Path outside workspace" });
-      fs3.mkdirSync(path3.dirname(absPath), { recursive: true });
-      fs3.writeFileSync(absPath, buf);
+      fs4.mkdirSync(path4.dirname(absPath), { recursive: true });
+      fs4.writeFileSync(absPath, buf);
       const cleanRel = toPosixRel(workspaceRoot, absPath);
       store.update((draft) => {
         const p = draft.projects[projectId];
@@ -1525,7 +1718,7 @@ data: ${JSON.stringify(payload)}
       return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   };
-  const server = http.createServer(async (req, res) => {
+  const server = http2.createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.setHeader(
@@ -1634,15 +1827,17 @@ data: ${JSON.stringify({ ok: true, port: boundPort })}
         }
       }
       sseClients.clear();
-      await new Promise((resolve) => server.close(() => resolve()));
+      const closed = new Promise((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
     }
   };
 }
 
 // server/host.ts
-import fs4 from "node:fs";
-import path4 from "node:path";
-import { fileURLToPath } from "node:url";
+import fs5 from "node:fs";
+import path5 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 function configuredHost() {
   const raw = process.env.VIDEO_STUDIO_HOST?.trim().toLowerCase();
   return raw === "claude" || raw === "antigravity" ? raw : void 0;
@@ -1652,21 +1847,21 @@ function detectHost(clientName) {
 }
 function claudeInstructions() {
   try {
-    const here = path4.dirname(fileURLToPath(import.meta.url));
-    return fs4.readFileSync(path4.resolve(here, "..", "claude", "INSTRUCTIONS.md"), "utf-8").trim();
+    const here = path5.dirname(fileURLToPath2(import.meta.url));
+    return fs5.readFileSync(path5.resolve(here, "..", "claude", "INSTRUCTIONS.md"), "utf-8").trim();
   } catch {
     return void 0;
   }
 }
 
 // server/qc.ts
-import { execFile as execFile3 } from "node:child_process";
-import fs5 from "node:fs";
+import { execFile as execFile4 } from "node:child_process";
+import fs6 from "node:fs";
 import { promisify as promisify3 } from "node:util";
-var execFileAsync3 = promisify3(execFile3);
+var execFileAsync3 = promisify3(execFile4);
 async function runQuickQcAudit(workspaceRoot, videoRelPath, range) {
   const absPath = resolveSafePath(workspaceRoot, videoRelPath);
-  if (!absPath || !fs5.existsSync(absPath)) {
+  if (!absPath || !fs6.existsSync(absPath)) {
     throw new Error(`Video not found in workspace: ${videoRelPath}`);
   }
   const probe = await probeMedia(workspaceRoot, videoRelPath);
@@ -1847,9 +2042,9 @@ async function runQuickQcAudit(workspaceRoot, videoRelPath, range) {
 }
 
 // server/skills.ts
-import fs6 from "node:fs";
+import fs7 from "node:fs";
 import os2 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 function parseFrontmatter(mdText) {
   if (!mdText.startsWith("---")) return {};
   const endIdx = mdText.indexOf("\n---", 3);
@@ -1898,23 +2093,23 @@ function extractReadmeSummary(readmeText) {
   return { name: heading, description: body };
 }
 function scanSkillRoot(rootDir, source, pluginName) {
-  if (!fs6.existsSync(rootDir)) return [];
+  if (!fs7.existsSync(rootDir)) return [];
   let entries;
   try {
-    entries = fs6.readdirSync(rootDir, { withFileTypes: true });
+    entries = fs7.readdirSync(rootDir, { withFileTypes: true });
   } catch {
     return [];
   }
   const out = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
-    const fullDir = path5.join(rootDir, entry.name);
+    const fullDir = path6.join(rootDir, entry.name);
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    const skillMd = path5.join(fullDir, "SKILL.md");
-    const readmeMd = path5.join(fullDir, "README.md");
-    if (fs6.existsSync(skillMd)) {
+    const skillMd = path6.join(fullDir, "SKILL.md");
+    const readmeMd = path6.join(fullDir, "README.md");
+    if (fs7.existsSync(skillMd)) {
       try {
-        const text = fs6.readFileSync(skillMd, "utf-8");
+        const text = fs7.readFileSync(skillMd, "utf-8");
         const fm = parseFrontmatter(text);
         out.push({
           id: entry.name,
@@ -1928,9 +2123,9 @@ function scanSkillRoot(rootDir, source, pluginName) {
       } catch {
       }
     }
-    if (fs6.existsSync(readmeMd)) {
+    if (fs7.existsSync(readmeMd)) {
       try {
-        const text = fs6.readFileSync(readmeMd, "utf-8");
+        const text = fs7.readFileSync(readmeMd, "utf-8");
         const meta = extractReadmeSummary(text);
         out.push({
           id: entry.name,
@@ -1944,8 +2139,8 @@ function scanSkillRoot(rootDir, source, pluginName) {
       } catch {
       }
     }
-    const nestedSkillsDir = path5.join(fullDir, "skills");
-    if (source === "workspace" && fs6.existsSync(nestedSkillsDir)) {
+    const nestedSkillsDir = path6.join(fullDir, "skills");
+    if (source === "workspace" && fs7.existsSync(nestedSkillsDir)) {
       out.push({
         id: entry.name,
         name: entry.name,
@@ -1960,27 +2155,27 @@ function scanSkillRoot(rootDir, source, pluginName) {
 function discoverAllSkills(workspaceRoot, includePlugins = true, host = "antigravity") {
   const byId = /* @__PURE__ */ new Map();
   const workspaceCandidates = [
-    path5.join(workspaceRoot, "skills"),
-    path5.join(workspaceRoot, ".agents", "skills"),
-    path5.join(workspaceRoot, "_agents", "skills"),
-    ...host === "claude" ? [path5.join(workspaceRoot, ".claude", "skills")] : []
+    path6.join(workspaceRoot, "skills"),
+    path6.join(workspaceRoot, ".agents", "skills"),
+    path6.join(workspaceRoot, "_agents", "skills"),
+    ...host === "claude" ? [path6.join(workspaceRoot, ".claude", "skills")] : []
   ];
   for (const dir of workspaceCandidates) {
     for (const s of scanSkillRoot(dir, "workspace")) {
       if (!byId.has(s.id)) byId.set(s.id, s);
     }
   }
-  const globalSkillsDir = host === "claude" ? path5.join(os2.homedir(), ".claude", "skills") : path5.join(os2.homedir(), ".gemini", "config", "skills");
+  const globalSkillsDir = host === "claude" ? path6.join(os2.homedir(), ".claude", "skills") : path6.join(os2.homedir(), ".gemini", "config", "skills");
   for (const s of scanSkillRoot(globalSkillsDir, "global")) {
     if (!byId.has(s.id)) byId.set(s.id, s);
   }
   if (includePlugins && host === "antigravity") {
-    const pluginsDir = path5.join(os2.homedir(), ".gemini", "config", "plugins");
-    if (fs6.existsSync(pluginsDir)) {
+    const pluginsDir = path6.join(os2.homedir(), ".gemini", "config", "plugins");
+    if (fs7.existsSync(pluginsDir)) {
       try {
-        for (const pEntry of fs6.readdirSync(pluginsDir, { withFileTypes: true })) {
+        for (const pEntry of fs7.readdirSync(pluginsDir, { withFileTypes: true })) {
           if (pEntry.name.startsWith(".") || pEntry.name === "video-studio") continue;
-          const pSkillsDir = path5.join(pluginsDir, pEntry.name, "skills");
+          const pSkillsDir = path6.join(pluginsDir, pEntry.name, "skills");
           for (const s of scanSkillRoot(pSkillsDir, "plugin", pEntry.name)) {
             const uniqueKey = byId.has(s.id) ? `${pEntry.name}:${s.id}` : s.id;
             if (!byId.has(uniqueKey)) {
@@ -2000,26 +2195,26 @@ function discoverAllSkills(workspaceRoot, includePlugins = true, host = "antigra
 }
 
 // server/index.ts
-var execFileAsync4 = promisify4(execFile4);
-var APP_URI = "ui://video-studio/app.html";
+var execFileAsync4 = promisify4(execFile5);
+var APP_URI2 = "ui://video-studio/app.html";
 function isVideoWorkspaceDir(dirPath) {
-  return fs7.existsSync(dirPath) && fs7.existsSync(path6.join(dirPath, "raw_footage")) && fs7.existsSync(path6.join(dirPath, "export"));
+  return fs8.existsSync(dirPath) && fs8.existsSync(path7.join(dirPath, "raw_footage")) && fs8.existsSync(path7.join(dirPath, "export"));
 }
 function resolveDefaultWorkspace() {
   if (process.env.VIDEO_STUDIO_DEFAULT_WORKSPACE?.trim()) {
     return expandHomeDir(process.env.VIDEO_STUDIO_DEFAULT_WORKSPACE);
   }
   try {
-    const serverRealPath = fs7.realpathSync(fileURLToPath2(import.meta.url));
-    const pluginParent = path6.resolve(path6.dirname(serverRealPath), "..", "..");
+    const serverRealPath = fs8.realpathSync(fileURLToPath3(import.meta.url));
+    const pluginParent = path7.resolve(path7.dirname(serverRealPath), "..", "..");
     if (isVideoWorkspaceDir(pluginParent)) return pluginParent;
   } catch {
   }
   const cwd = process.cwd();
-  if (cwd && cwd !== path6.parse(cwd).root && cwd !== os3.homedir() && isVideoWorkspaceDir(cwd)) {
+  if (cwd && cwd !== path7.parse(cwd).root && cwd !== os3.homedir() && isVideoWorkspaceDir(cwd)) {
     return cwd;
   }
-  return path6.join(os3.homedir(), "VideoStudioWorkspace");
+  return path7.join(os3.homedir(), "VideoStudioWorkspace");
 }
 var DEFAULT_WORKSPACE = resolveDefaultWorkspace();
 var ALLOWED_ASSET_ROOTS = [
@@ -2033,7 +2228,7 @@ var ALLOWED_ASSET_ROOTS = [
   "export/"
 ];
 function parseArgs() {
-  let dataDir = process.env.PLUGIN_DATA || path6.join(os3.homedir(), ".gemini", "video-studio-data");
+  let dataDir = process.env.PLUGIN_DATA || path7.join(os3.homedir(), ".gemini", "video-studio-data");
   for (const arg of process.argv.slice(2)) {
     if (arg.startsWith("--data-dir=")) {
       dataDir = arg.slice("--data-dir=".length);
@@ -2045,10 +2240,10 @@ function getUiHtmlPath() {
   if (process.env.VIDEO_STUDIO_APP_HTML) {
     return process.env.VIDEO_STUDIO_APP_HTML;
   }
-  const here = path6.dirname(fileURLToPath2(import.meta.url));
-  const candidate = path6.resolve(here, "ui", "index.html");
-  if (fs7.existsSync(candidate)) return candidate;
-  return path6.resolve(here, "..", "dist", "ui", "index.html");
+  const here = path7.dirname(fileURLToPath3(import.meta.url));
+  const candidate = path7.resolve(here, "ui", "index.html");
+  if (fs8.existsSync(candidate)) return candidate;
+  return path7.resolve(here, "..", "dist", "ui", "index.html");
 }
 function makeTextResult(text, structuredContent) {
   return {
@@ -2064,9 +2259,14 @@ function makeErrorResult(message) {
 }
 async function main() {
   const { dataDir } = parseArgs();
+  const browserMode = process.argv.includes("--browser");
+  if (browserMode) {
+    process.env.VIDEO_STUDIO_HOST ??= "claude";
+    if (await isBrowserHostRunning()) return;
+  }
   const store = new StateStore(dataDir, DEFAULT_WORKSPACE);
   store.update((draft) => {
-    if (!fs7.existsSync(draft.activeWorkspace)) {
+    if (!fs8.existsSync(draft.activeWorkspace)) {
       draft.activeWorkspace = DEFAULT_WORKSPACE;
     }
     ensureWorkspaceStructure(draft.activeWorkspace);
@@ -2106,18 +2306,18 @@ async function main() {
   registerAppResource(
     server,
     "Video Studio",
-    APP_URI,
+    APP_URI2,
     {
       description: "Video Studio interactive UI",
       _meta: { ui: resourceUiMeta }
     },
     async () => {
       const htmlPath = getUiHtmlPath();
-      const html = fs7.existsSync(htmlPath) ? fs7.readFileSync(htmlPath, "utf-8") : `<!doctype html><html><body><h2>Video Studio UI not built yet (${htmlPath})</h2></body></html>`;
+      const html = fs8.existsSync(htmlPath) ? fs8.readFileSync(htmlPath, "utf-8") : `<!doctype html><html><body><h2>Video Studio UI not built yet (${htmlPath})</h2></body></html>`;
       return {
         contents: [
           {
-            uri: APP_URI,
+            uri: APP_URI2,
             mimeType: RESOURCE_MIME_TYPE,
             text: html,
             _meta: { ui: resourceUiMeta }
@@ -2141,7 +2341,7 @@ async function main() {
         seekSec: z.number().optional().describe("Seek Watch player to timestamp in seconds")
       },
       _meta: {
-        ui: { resourceUri: APP_URI },
+        ui: { resourceUri: APP_URI2 },
         "com.google.antigravity/ui": {
           entrypoints: [
             { type: "aux_pane", title: "Video Studio", hideFloatingComposer: true },
@@ -2259,7 +2459,7 @@ async function main() {
     async (args) => {
       const root = store.getState().activeWorkspace;
       const absHtml = resolveSafePath(root, args.htmlPath);
-      if (!absHtml || !fs7.existsSync(absHtml)) {
+      if (!absHtml || !fs8.existsSync(absHtml)) {
         return makeErrorResult(`Storyboard HTML not found in workspace: ${args.htmlPath}`);
       }
       store.update((draft) => {
@@ -2419,7 +2619,7 @@ async function main() {
     async (args) => {
       const root = store.getState().activeWorkspace;
       const abs = resolveSafePath(root, args.assetPath);
-      if (!abs || !fs7.existsSync(abs)) {
+      if (!abs || !fs8.existsSync(abs)) {
         return makeErrorResult(`Layered asset not found in workspace: ${args.assetPath}`);
       }
       const cleanRel = toPosixRel(root, abs);
@@ -2437,7 +2637,7 @@ async function main() {
         const hist = proj.publishMeta.layerHistory ??= [];
         hist.unshift({
           id: `lyr-${Date.now().toString(36)}`,
-          label: args.label || path6.basename(cleanRel),
+          label: args.label || path7.basename(cleanRel),
           assetPath: cleanRel,
           interactionId: args.interactionId,
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -2573,7 +2773,7 @@ async function main() {
       return makeTextResult(`Marked ${count} annotation(s) resolved on ${args.projectId}.`);
     }
   );
-  const appMeta = { ui: { resourceUri: APP_URI, visibility: ["app"] } };
+  const appMeta = { ui: { resourceUri: APP_URI2, visibility: ["app"] } };
   registerAppTool(
     server,
     "app_set_chat_task",
@@ -2886,39 +3086,39 @@ async function main() {
     },
     async (args) => {
       const src = expandHomeDir(args.sourceAbsPath);
-      if (!fs7.existsSync(src) || !fs7.statSync(src).isFile()) {
+      if (!fs8.existsSync(src) || !fs8.statSync(src).isFile()) {
         return makeErrorResult(`Source file not found: ${src}`);
       }
       if (!/\.(mp4|mov|mkv|webm|mp3|wav|m4a|aac|jpg|jpeg|png|webp|svg|md|txt|json|html|css|pdf)$/i.test(src)) {
-        return makeErrorResult(`Unsupported file extension: ${path6.basename(src)}`);
+        return makeErrorResult(`Unsupported file extension: ${path7.basename(src)}`);
       }
       const workspaceRoot = store.getState().activeWorkspace;
       const targetDirClean = args.targetDir.replace(/^\/+|\/+$/g, "") || "raw_footage";
       const destDirAbs = resolveSafePath(workspaceRoot, targetDirClean);
       if (!destDirAbs) return makeErrorResult(`Invalid target directory: ${targetDirClean}`);
-      fs7.mkdirSync(destDirAbs, { recursive: true });
-      let filename = path6.basename(src);
-      let destAbs = resolveSafePath(workspaceRoot, path6.join(targetDirClean, filename));
+      fs8.mkdirSync(destDirAbs, { recursive: true });
+      let filename = path7.basename(src);
+      let destAbs = resolveSafePath(workspaceRoot, path7.join(targetDirClean, filename));
       if (!destAbs) return makeErrorResult("Invalid target filename");
-      if (fs7.existsSync(destAbs)) {
-        const ext = path6.extname(filename);
-        const stem = path6.basename(filename, ext);
+      if (fs8.existsSync(destAbs)) {
+        const ext = path7.extname(filename);
+        const stem = path7.basename(filename, ext);
         let idx = 2;
-        while (fs7.existsSync(destAbs)) {
+        while (fs8.existsSync(destAbs)) {
           filename = `${stem}_${idx}${ext}`;
-          destAbs = resolveSafePath(workspaceRoot, path6.join(targetDirClean, filename));
+          destAbs = resolveSafePath(workspaceRoot, path7.join(targetDirClean, filename));
           idx++;
         }
       }
       if (args.operation === "move") {
         try {
-          fs7.renameSync(src, destAbs);
+          fs8.renameSync(src, destAbs);
         } catch {
-          fs7.copyFileSync(src, destAbs);
-          fs7.unlinkSync(src);
+          fs8.copyFileSync(src, destAbs);
+          fs8.unlinkSync(src);
         }
       } else {
-        fs7.copyFileSync(src, destAbs);
+        fs8.copyFileSync(src, destAbs);
       }
       const relPath = toPosixRel(workspaceRoot, destAbs);
       const isMedia = /\.(mp4|mov|mkv|webm|mp3|wav|m4a|aac)$/i.test(relPath);
@@ -3164,10 +3364,10 @@ async function main() {
     async (args) => {
       const root = store.getState().activeWorkspace;
       const abs = resolveSafePath(root, args.jsonPath);
-      if (!abs || !fs7.existsSync(abs)) {
+      if (!abs || !fs8.existsSync(abs)) {
         return makeErrorResult(`Storyboard JSON not found: ${args.jsonPath}`);
       }
-      const parsed = JSON.parse(fs7.readFileSync(abs, "utf-8"));
+      const parsed = JSON.parse(fs8.readFileSync(abs, "utf-8"));
       return makeTextResult("ok", { storyboard: parsed });
     }
   );
@@ -3179,7 +3379,7 @@ async function main() {
         timeout: 5e3
       });
     } else {
-      await execFileAsync4("xdg-open", [selectFile ? path6.dirname(absTarget) : absTarget], {
+      await execFileAsync4("xdg-open", [selectFile ? path7.dirname(absTarget) : absTarget], {
         timeout: 5e3
       });
     }
@@ -3204,9 +3404,9 @@ async function main() {
         return makeErrorResult(`Invalid workspace path: ${args.relPath}`);
       }
       if (args.isDir) {
-        if (!fs7.existsSync(abs)) {
+        if (!fs8.existsSync(abs)) {
           if (args.createIfMissing && ALLOWED_ASSET_ROOTS.some((p) => `${cleanRel}/`.startsWith(p))) {
-            fs7.mkdirSync(abs, { recursive: true });
+            fs8.mkdirSync(abs, { recursive: true });
           } else {
             return makeErrorResult(`Folder not found in workspace: ${cleanRel}`);
           }
@@ -3218,7 +3418,7 @@ async function main() {
           return makeErrorResult(`File manager open failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      if (!fs7.existsSync(abs)) {
+      if (!fs8.existsSync(abs)) {
         return makeErrorResult(`File not found in workspace: ${args.relPath}`);
       }
       try {
@@ -3247,20 +3447,20 @@ async function main() {
       const root = stateSnapshot.activeWorkspace;
       const proj = stateSnapshot.projects[args.projectId];
       if (!proj) return makeErrorResult(`Project not found: ${args.projectId}`);
-      const relDest = args.outputRelPath || path6.join("export", "thumbnails", `${args.projectId}_layered.svg`);
+      const relDest = args.outputRelPath || path7.join("export", "thumbnails", `${args.projectId}_layered.svg`);
       const absDest = resolveSafePath(root, relDest);
       if (!absDest || !relDest.toLowerCase().endsWith(".svg")) {
         return makeErrorResult("Invalid output .svg path");
       }
-      fs7.mkdirSync(path6.dirname(absDest), { recursive: true });
+      fs8.mkdirSync(path7.dirname(absDest), { recursive: true });
       let bgMarkup = `<rect x="0" y="0" width="1080" height="1920" fill="url(#paperGrad)"/>`;
       const srcCandidate = args.sourceImageRelPath || proj.publishMeta.selectedThumbnailPath || proj.publishMeta.speakerRefPath || proj.thumbnails[0];
       if (srcCandidate) {
         const absSrc = resolveSafePath(root, srcCandidate);
-        if (absSrc && fs7.existsSync(absSrc) && /\.(jpg|jpeg|png|webp)$/i.test(absSrc)) {
-          const ext = path6.extname(absSrc).toLowerCase();
+        if (absSrc && fs8.existsSync(absSrc) && /\.(jpg|jpeg|png|webp)$/i.test(absSrc)) {
+          const ext = path7.extname(absSrc).toLowerCase();
           const mime = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
-          const b64 = fs7.readFileSync(absSrc).toString("base64");
+          const b64 = fs8.readFileSync(absSrc).toString("base64");
           bgMarkup = `<image href="data:${mime};base64,${b64}" x="0" y="0" width="1080" height="1920" preserveAspectRatio="xMidYMid slice"/>`;
         }
       }
@@ -3297,7 +3497,7 @@ async function main() {
   </g>
 </svg>
 `;
-      fs7.writeFileSync(absDest, svgDoc, "utf-8");
+      fs8.writeFileSync(absDest, svgDoc, "utf-8");
       const cleanRel = toPosixRel(root, absDest);
       const state = store.update((draft) => {
         const p = draft.projects[args.projectId];
@@ -3416,15 +3616,15 @@ async function main() {
         );
       }
       const abs = resolveSafePath(root, cleanRel);
-      if (!abs || !fs7.existsSync(abs)) {
+      if (!abs || !fs8.existsSync(abs)) {
         return makeErrorResult(`Asset not found: ${cleanRel}`);
       }
-      const stat = fs7.statSync(abs);
+      const stat = fs8.statSync(abs);
       if (!stat.isFile()) {
         return makeErrorResult(`Only individual files can be deleted here: ${cleanRel}`);
       }
       try {
-        fs7.unlinkSync(abs);
+        fs8.unlinkSync(abs);
       } catch (err) {
         return makeErrorResult(`Failed to delete ${cleanRel}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -3476,7 +3676,7 @@ async function main() {
         return makeTextResult("ok", { state: cur, freedBytes: 0, removedCount: 0 });
       }
       const scratchAbs = resolveSafePath(root, scratchRel);
-      if (!scratchAbs || !fs7.existsSync(scratchAbs)) {
+      if (!scratchAbs || !fs8.existsSync(scratchAbs)) {
         return makeTextResult("ok", { state: cur, freedBytes: 0, removedCount: 0 });
       }
       let freedBytes = 0;
@@ -3492,27 +3692,27 @@ async function main() {
       ]);
       const countDirSize = (dir) => {
         let sum = 0;
-        for (const e of fs7.readdirSync(dir, { withFileTypes: true })) {
-          const p = path6.join(dir, e.name);
+        for (const e of fs8.readdirSync(dir, { withFileTypes: true })) {
+          const p = path7.join(dir, e.name);
           if (e.isDirectory()) sum += countDirSize(p);
-          else if (e.isFile()) sum += fs7.statSync(p).size;
+          else if (e.isFile()) sum += fs8.statSync(p).size;
         }
         return sum;
       };
       if (args.mode === "all") {
         freedBytes = countDirSize(scratchAbs);
-        fs7.rmSync(scratchAbs, { recursive: true, force: true });
+        fs8.rmSync(scratchAbs, { recursive: true, force: true });
         removedCount = 1;
       } else {
-        for (const entry of fs7.readdirSync(scratchAbs, { withFileTypes: true })) {
-          const full = path6.join(scratchAbs, entry.name);
+        for (const entry of fs8.readdirSync(scratchAbs, { withFileTypes: true })) {
+          const full = path7.join(scratchAbs, entry.name);
           if (entry.isDirectory() && cacheDirs.has(entry.name)) {
             freedBytes += countDirSize(full);
-            fs7.rmSync(full, { recursive: true, force: true });
+            fs8.rmSync(full, { recursive: true, force: true });
             removedCount++;
           } else if (entry.isFile() && (/^(audio_|foley_|base_|full_base|probe_|trimmed_|full_trimmed|full_master)/.test(entry.name) || entry.name.endsWith("_colorsync_rec709.mov"))) {
-            freedBytes += fs7.statSync(full).size;
-            fs7.unlinkSync(full);
+            freedBytes += fs8.statSync(full).size;
+            fs8.unlinkSync(full);
             removedCount++;
           }
         }
@@ -3564,6 +3764,13 @@ async function main() {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  if (browserMode) {
+    await startBrowserHost(server, {
+      workspace: () => store.getState().activeWorkspace,
+      onIdle: shutdown
+    });
+    return;
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

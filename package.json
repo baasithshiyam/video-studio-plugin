@@ -7,7 +7,10 @@
   "scripts": {
     "build:ui": "vite build",
     "build:server": "esbuild server/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs --packages=external",
-    "build": "npm run build:ui && npm run build:server",
+    "build:browser": "esbuild ui/browserHost.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/ui/browser-host.js",
+    "build": "npm run build:ui && npm run build:browser && npm run build:server",
+    "browser": "./start.sh",
+    "install:browser": "node scripts/install-browser.mjs",
     "typecheck": "tsc --noEmit",
     "install:plugin": "node scripts/install.mjs",
     "install:claude": "node scripts/install-claude.mjs",

@@ -755,7 +755,10 @@ export async function startMediaServer(
         }
       }
       sseClients.clear();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      // A paused video can hold its connection open and keep close() waiting.
+      server.closeAllConnections();
+      await closed;
     },
   };
 }
